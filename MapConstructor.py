@@ -25,6 +25,7 @@ import lightgbm as lgb
 import pickle
 import multiprocessing
 from scipy import ndimage
+from scipy.ndimage import map_coordinates
 from scipy.ndimage.filters import maximum_filter
 plt.switch_backend('Agg')
 np.seterr(all='ignore')
@@ -97,10 +98,8 @@ def Equirect_Rotate(src_img, rot_x, rot_y, rot_z, isInverse = False, unit = 'deg
     if(isInverse):
         Rot_Matrix = np.transpose(Rot_Matrix)
     
-    out_img = np.zeros_like(src_img)
-
     # mapping equirect coordinate into LonLat coordinate system
-    out_LonLat = Pixel2LonLat(out_img)
+    out_LonLat = Pixel2LonLat(np.zeros_like(src_img))
 
     # mapping LonLat coordinate into xyz(sphere) coordinate system
     out_xyz = LonLat2Sphere(out_LonLat)
@@ -115,7 +114,10 @@ def Equirect_Rotate(src_img, rot_x, rot_y, rot_z, isInverse = False, unit = 'deg
     # mapping LonLat coordinate into equirect coordinate system
     src_Pixel = LonLat2Pixel(src_LonLat)
     
-    out_img = src_img[src_Pixel[:,:,0], src_Pixel[:,:,1]]
+    # Use map_coordinates for faster interpolation
+    coords = [src_Pixel[:,:,0].ravel(), src_Pixel[:,:,1].ravel()]
+    out_img_flat = map_coordinates(src_img, coords, order=1, mode='wrap')
+    out_img = out_img_flat.reshape(src_img.shape)
     
     return out_img
 
@@ -130,8 +132,12 @@ def calc_pixel_diag(dm, x, y, r):
     pixel_h = 2*math.pi*r / dm[1] * math.cos(abs(y-dm[0]/2)/(dm[0]/2)*math.pi/2)
     return (pixel_v**2+pixel_h**2)**0.5
 
-with open('neigh.pickle', 'rb') as f:
-    neigh = pickle.load(f)
+neigh = None
+try:
+    with open('neigh.pickle', 'rb') as f:
+        neigh = pickle.load(f)
+except FileNotFoundError:
+    print("Warning: 'neigh.pickle' not found. Climate prediction type 'neigh' will not be available.")
     
 with open('pop_den_dict.pickle', 'rb') as f:
     pop_den_dict = pickle.load(f)
@@ -567,6 +573,8 @@ class MapMaker:
         self.df['height'] = self.above_part[~np.isnan(self.temperatures)]*self.g_0/g_0_earth
 
         if climate_prediction_type == 'neigh':
+            if neigh is None:
+                raise FileNotFoundError("Climate prediction type 'neigh' is not available because 'neigh.pickle' was not found.")
             self.df['climate'] = neigh.predict(self.df[['temperature','precipitations']])
             self.df.loc[self.df[self.df.temperature>30].index,'climate']=8 # venusian hammam
             self.climate = pd.crosstab(self.df.lat, self.df.long, self.df.climate, aggfunc=np.mean, dropna=False)#.values
@@ -1562,8 +1570,12 @@ class MapMaker:
     def save_map_file(self, fig, ax, key, cbar, i, w, sl, ss, angle_lon, projection, solar_irradiance=1361, 
                       sea_level_pressure=101325, maptype='altitude', read_file=True, facecolor='white', hs=None, shade=None):
         
-        image_stream = io.BytesIO()
-        fig.savefig(image_stream, dpi=self.dpi, quality=95, pad_inches=0.1, bbox_inches='tight', facecolor=facecolor)
+        fig.set_facecolor(facecolor)
+        fig.tight_layout(pad=0.1)
+        fig.canvas.draw()
+        img = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
+        img = img.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+        img = cv.cvtColor(img, cv.COLOR_RGB2BGR)
 
         plt.draw()
         fig.clf()
@@ -1573,10 +1585,6 @@ class MapMaker:
         del fig, ax, key, cbar
         plt.ioff()
         gc.collect()
-
-        image_stream.seek(0)
-        file_bytes = np.asarray(bytearray(image_stream.read()), dtype=np.uint8)
-        img = cv.imdecode(file_bytes, cv.IMREAD_COLOR)
             
         if hs is not None:
             img = cv.cvtColor(img, cv.COLOR_RGB2HSV)
